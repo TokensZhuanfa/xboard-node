@@ -27,7 +27,7 @@ DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-DEFAULT_DOWNLOAD_BASE="https://github.com/cedar2025/xboard-node/releases"
+DEFAULT_DOWNLOAD_BASE="https://github.com/TokensZhuanfa/xboard-node/releases"
 
 ACTION="${DEFAULT_ACTION}"
 MODE=""
@@ -486,6 +486,11 @@ resolve_download_url() {
         DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/latest/download/${artifact}"
     else
         DOWNLOAD_URL="${DEFAULT_DOWNLOAD_BASE}/download/${RELEASE_VERSION}/${artifact}"
+    fi
+    # Fork addition: optional mirror prefix for networks where github.com is
+    # unreachable, e.g. GH_PROXY="https://gh-proxy.com/" bash install.sh ...
+    if [ -n "${GH_PROXY:-}" ]; then
+        DOWNLOAD_URL="${GH_PROXY}${DOWNLOAD_URL}"
     fi
 }
 
