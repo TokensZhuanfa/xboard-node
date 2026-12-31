@@ -135,6 +135,7 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *buf.Link, email, 
 	}
 
 	limiter := d.limiterFor(email)
+	nlog.Core().Info("xray-diag: trackLink", "email", email, "hasLimiter", limiter != nil)
 
 	if limiter != nil {
 		link.Writer = &rateLimitWriter{
@@ -189,6 +190,11 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits m
 			d.speedLimiters[email] = l
 		}
 	}
+	keys := make([]string, 0, len(d.speedLimiters))
+	for k := range d.speedLimiters {
+		keys = append(keys, k)
+	}
+	nlog.Core().Info("xray-diag: UpdateLimits", "speedKeys", keys, "deviceKeys", len(deviceLimits))
 }
 
 // ResetConns clears all tracked connection state.
