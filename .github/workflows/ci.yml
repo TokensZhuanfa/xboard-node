@@ -90,11 +90,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: xboard-node ${{ github.ref_name }} (REALITY PQ patched)
+          name: xboard-node ${{ github.ref_name }} (upstream xray)
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            Custom build with X25519MLKEM768-compatible REALITY. See README-PATCH.md.
-
-            **Do not use xtls-rprx-vision flow with this build** (unsafe memory incompatibility with the new reality library).
+            Built on pristine upstream xray-core — no patches. REALITY post-quantum and xtls-rprx-vision are native.
           files: |
             dist/xboard-node-linux-amd64
             dist/xboard-node-linux-arm64
