@@ -1,18 +1,16 @@
 package xray
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport"
 )
 
 func newTestDispatcher() *LimitDispatcher {
-	return &LimitDispatcher{
-		limitedIPs: make(map[string]map[string]int),
-	}
+	return NewLimitDispatcher(nil)
 }
 
 type nopReader struct{}
@@ -29,7 +27,7 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 
 	emailToUID := make(map[string]int)
 	deviceLimits := make(map[string]int)
-	speedLimits := make(map[string]int)
+	speedBPS := make(map[string]int64)
 	for _, u := range users {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
@@ -37,10 +35,10 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 			deviceLimits[email] = u.DeviceLimit
 		}
 		if u.SpeedLimit > 0 {
-			speedLimits[email] = u.SpeedLimit
+			speedBPS[email] = int64(u.SpeedLimit) * 1_000_000 / 8
 		}
 	}
-	ld.UpdateLimits(emailToUID, deviceLimits, speedLimits)
+	ld.UpdateLimits(emailToUID, deviceLimits, speedBPS, nil)
 
 	email1 := userEmail(1)
 
@@ -79,7 +77,7 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 
 	email := userEmail(1)
 	deviceLimits := map[string]int{email: 2}
-	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil, nil)
 
 	// Add 2 IPs
 	ld.checkDeviceLimit(email, "1.1.1.1", true)
@@ -104,7 +102,7 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 
 	email1 := userEmail(1)
 	email2 := userEmail(2)
-	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil, nil)
 
 	ic1 := &ipCounter{}
 	r1 := &atomic.Int64{}
@@ -163,7 +161,7 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 
 	email := userEmail(1)
 	// No device limit set for this user
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil, nil, nil)
 
 	// Should use fast path (sync.Map), no lock needed
 	for i := 0; i < 100; i++ {
@@ -185,36 +183,51 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	}
 }
 
-
-func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
+func TestLimitDispatcher_TrackLinkPreservesReaderWithoutLimiter(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil, nil)
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
-	link := &transport.Link{Reader: origReader, Writer: origWriter}
+	link := &buf.Link{Reader: origReader, Writer: origWriter}
 
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
 
 	if link.Reader != origReader {
-		t.Fatal("trackLink must not replace link.Reader")
+		t.Fatal("trackLink without speed limit must not replace link.Reader")
 	}
 	if link.Writer == origWriter {
 		t.Fatal("trackLink should wrap link.Writer for lifecycle callbacks")
 	}
 }
 
+func TestLimitDispatcher_TrackLinkInstallsRateLimiters(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, map[string]int64{email: 1000000}, nil)
+
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
+	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
+
+	if _, ok := link.Writer.(*rateLimitWriter); !ok {
+		t.Fatalf("expected rateLimitWriter on limited user, got %T", link.Writer)
+	}
+	if _, ok := link.Reader.(*rateLimitReader); !ok {
+		t.Fatalf("expected rateLimitReader on limited user, got %T", link.Reader)
+	}
+}
+
 func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil, nil)
 	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
 		t.Fatal("first connection should be allowed")
 	}
 
-	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(link, email, "1.1.1.1", true)
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
+	ld.trackLink(context.Background(), link, email, "1.1.1.1", true)
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)

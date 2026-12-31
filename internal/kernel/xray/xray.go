@@ -3,6 +3,7 @@ package xray
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -15,9 +16,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/stats"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -128,13 +126,30 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return fmt.Errorf("parse xray config: %w", err)
 	}
 
-	// ── Phase 2: Create instance (global lock for LD capture) ───────────
-	xrayCreationMu.Lock()
+	// ── Phase 2: Create instance, then inject the LimitDispatcher ──────
+	// Inbounds are withheld from the initial config so their handlers are
+	// created AFTER the dispatcher swap — inbound workers capture whatever
+	// instance.Dispatcher points to at handler-creation time. All exported
+	// upstream APIs; no linkname hacks needed in the post-features world.
+	inbounds := pbConfig.Inbound
+	pbConfig.Inbound = nil
+
 	inst, err := xrayCore.New(pbConfig)
-	ld := globalLimitDispatcher.Load()
-	xrayCreationMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
+	}
+
+	var ld *LimitDispatcher
+	if inst.Dispatcher != nil {
+		ld = NewLimitDispatcher(inst.Dispatcher)
+		ld.SetVisionMode(nodeConfig != nil && nodeConfig.Flow == "xtls-rprx-vision")
+		inst.Dispatcher = ld
+	}
+	for _, ib := range inbounds {
+		if err := xrayCore.AddInboundHandler(inst, ib); err != nil {
+			inst.Close()
+			return fmt.Errorf("add inbound handler: %w", err)
+		}
 	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
@@ -162,8 +177,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
 	closeOld(old, oldLD)
 
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.updateLimits(users)
 
 	nlog.Core().Info("xray started",
 		"users", len(users),
@@ -177,8 +191,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.updateLimits(users)
 
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
@@ -262,7 +275,7 @@ func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 	x.mu.Lock()
 	x.speedLimitFunc = fn
 	x.mu.Unlock()
-	x.updateBandwidthLimits(nil)
+	x.updateLimits(nil)
 }
 
 // SetDeviceLimitFunc is a no-op for xray — device limits are already
@@ -313,8 +326,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		// No new kernel users, but properties (limits) may have changed.
 		x.users = merged
 		x.mu.Unlock()
-		x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+		x.updateLimits(merged)
 		return 0, nil
 	}
 
@@ -353,8 +365,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	x.mu.Lock()
 	x.users = merged
 	x.mu.Unlock()
-	x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+	x.updateLimits(merged)
 
 	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
 	return added, nil
@@ -418,8 +429,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	x.mu.Lock()
 	x.users = kept
 	x.mu.Unlock()
-	x.updateDispatcherLimits(kept)
-	x.updateBandwidthLimits(kept)
+	x.updateLimits(kept)
 
 	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
 	return actualRemoved, nil
@@ -441,8 +451,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		// Only limits changed — update dispatcher without restart.
 		x.users = users
 		x.mu.Unlock()
-		x.updateDispatcherLimits(users)
-		x.updateBandwidthLimits(users)
+		x.updateLimits(users)
 		nlog.Core().Info("xray: limits updated, kernel unchanged")
 		return 0, 0, nil
 	}
@@ -486,8 +495,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 	x.mu.Lock()
 	x.users = users
 	x.mu.Unlock()
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.updateLimits(users)
 
 	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
 	return
@@ -505,13 +513,9 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("instance is nil")
 	}
 
-	im := x.instance.GetFeature(inbound.ManagerType())
-	if im == nil {
+	inboundMgr := x.instance.Inbound
+	if inboundMgr == nil {
 		return nil, fmt.Errorf("inbound manager not available")
-	}
-	inboundMgr, ok := im.(inbound.Manager)
-	if !ok {
-		return nil, fmt.Errorf("inbound manager type assertion failed")
 	}
 
 	handler, err := inboundMgr.GetHandler(context.Background(), x.inboundTag)
@@ -519,12 +523,9 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 		return nil, fmt.Errorf("get handler %q: %w", x.inboundTag, err)
 	}
 
-	gi, ok := handler.(xrayProxy.GetInbound)
-	if !ok {
-		return nil, fmt.Errorf("handler does not implement GetInbound")
-	}
-
-	um, ok := gi.GetInbound().(xrayProxy.UserManager)
+	// Post-features upstream: AlwaysOnInboundHandler exposes the protocol
+	// handler directly as the exported Proxy field.
+	um, ok := handler.Proxy.(xrayProxy.UserManager)
 	if !ok {
 		return nil, fmt.Errorf("protocol %q does not support UserManager", x.protocol)
 	}
@@ -571,8 +572,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 
 	case "shadowsocks":
 		if strings.HasPrefix(nc.Cipher, "2022-blake3-") {
-			// 2022-blake3 multi-user mode
-			mu.Account = &ss2022.MemoryAccount{Key: u.UUID}
+			// 2022-blake3 multi-user mode — mirrors upstream Account.AsAccount:
+			// base64-decode the key string, fall back to raw bytes.
+			raw, err := base64.StdEncoding.DecodeString(u.UUID)
+			if err != nil {
+				raw = []byte(u.UUID)
+			}
+			mu.Account = &ss2022.MemoryAccount{Key: raw}
 		} else {
 			// Traditional SS — build via getCipher path
 			ct := parseCipherType(nc.Cipher)
@@ -602,7 +608,8 @@ func parseCipherType(cipher string) shadowsocks.CipherType {
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		// upstream dropped the plain cipher; UNKNOWN fails loudly instead of misencrypting
+		return shadowsocks.CipherType_UNKNOWN
 	default:
 		return shadowsocks.CipherType_AES_256_GCM
 	}
@@ -707,12 +714,8 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 // when LimitDispatcher is not available. Returns per-user cumulative traffic.
 // Must be called with x.mu held.
 func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return nil, nil
-	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
+	mgr := x.instance.Stats
+	if mgr == nil {
 		return nil, nil
 	}
 
@@ -742,53 +745,27 @@ func (x *Xray) aggregateStats() (map[int][2]int64, error) {
 	return traffic, nil
 }
 
-// updateBandwidthLimits configures the patched xray-core bandwidth feature
-// with per-user speed limits in bytes per second.
-func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
-	x.mu.Lock()
-	inst := x.instance
-	fn := x.speedLimitFunc
-	currentUsers := x.users
-	x.mu.Unlock()
-	if inst == nil {
-		return
-	}
-	feat := inst.GetFeature(featurebandwidth.ManagerType())
-	if feat == nil {
-		return
-	}
-	bm, ok := feat.(featurebandwidth.Manager)
-	if !ok {
-		return
-	}
-	bm.Reset()
-	if users == nil {
-		users = currentUsers
-	}
-	for _, u := range users {
-		email := userEmail(u.ID)
-		if fn != nil {
-			bm.SetUserLimiter(email, fn(u.UUID))
-			continue
-		}
-		bps := int64(u.SpeedLimit) * 1_000_000 / 8
-		bm.SetUserLimit(email, bps)
-	}
-}
-
-// updateDispatcherLimits configures the LimitDispatcher with per-user
-// device-limit admission metadata only. Speed limits are enforced by the
-// patched xray-core bandwidth feature.
-func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
+// updateLimits pushes per-user device and speed limits into the
+// LimitDispatcher. Speed limiting is enforced by the dispatcher's own
+// rate-limiting link wrappers — no xray-internal bandwidth feature needed,
+// which is what allows using pristine upstream xray-core.
+func (x *Xray) updateLimits(users []model.UserSpec) {
 	x.mu.Lock()
 	ld := x.limitDispatcher
+	fn := x.speedLimitFunc
+	currentUsers := x.users
 	x.mu.Unlock()
 	if ld == nil {
 		return
 	}
+	if users == nil {
+		users = currentUsers
+	}
 
 	emailToUID := make(map[string]int, len(users)*2)
 	deviceLimits := make(map[string]int)
+	speedBPS := make(map[string]int64)
+	customLimiters := make(map[string]*rate.Limiter)
 
 	for _, u := range users {
 		email := userEmail(u.ID)
@@ -798,12 +775,18 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 			deviceLimits[email] = u.DeviceLimit
 			deviceLimits[u.UUID] = u.DeviceLimit
 		}
+		if fn != nil {
+			if l := fn(u.UUID); l != nil {
+				customLimiters[email] = l
+				continue
+			}
+		}
+		if u.SpeedLimit > 0 {
+			speedBPS[email] = int64(u.SpeedLimit) * 1_000_000 / 8
+		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	ld.UpdateLimits(emailToUID, deviceLimits, speedBPS, customLimiters)
 }
 
-// xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture
-// so that concurrent Xray instances in multi-node mode each capture their
-// own LimitDispatcher.
-var xrayCreationMu sync.Mutex
+
