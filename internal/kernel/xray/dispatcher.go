@@ -135,7 +135,6 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *buf.Link, email, 
 	}
 
 	limiter := d.limiterFor(email)
-	nlog.Core().Info("xray-diag: trackLink", "email", email, "hasLimiter", limiter != nil)
 
 	if limiter != nil {
 		link.Writer = &rateLimitWriter{
@@ -398,22 +397,33 @@ type rateLimitWriter struct {
 }
 
 func (w *rateLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	ctx := w.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	n := int(mb.Len())
-	// WaitN rejects requests larger than the burst size; cap the wait at burst
-	// so large writes still pass through — speed stays approximately correct
-	// because subsequent writes keep waiting.
-	if n > w.limiter.Burst() {
-		n = w.limiter.Burst()
-	}
-	if err := w.limiter.WaitN(ctx, n); err != nil {
+	if err := chargeTokens(w.ctx, w.limiter, int(mb.Len())); err != nil {
 		buf.ReleaseMulti(mb)
 		return err
 	}
 	return w.Writer.WriteMultiBuffer(mb)
+}
+
+// chargeTokens waits for the full byte count in burst-sized chunks. WaitN
+// rejects requests larger than the burst size, so large MultiBuffers must be
+// charged iteratively — capping the charge at burst would let oversized writes
+// through under-charged and break the rate guarantee.
+func chargeTokens(ctx context.Context, limiter *rate.Limiter, total int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	burst := limiter.Burst()
+	for total > 0 {
+		n := total
+		if n > burst {
+			n = burst
+		}
+		if err := limiter.WaitN(ctx, n); err != nil {
+			return err
+		}
+		total -= n
+	}
+	return nil
 }
 
 func (w *rateLimitWriter) Close() error {
@@ -438,19 +448,9 @@ type rateLimitReader struct {
 }
 
 func (r *rateLimitReader) throttle(mb buf.MultiBuffer) (buf.MultiBuffer, error) {
-	ctx := r.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	n := int(mb.Len())
-	if n > r.limiter.Burst() {
-		n = r.limiter.Burst()
-	}
-	if n > 0 {
-		if werr := r.limiter.WaitN(ctx, n); werr != nil {
-			buf.ReleaseMulti(mb)
-			return nil, werr
-		}
+	if err := chargeTokens(r.ctx, r.limiter, int(mb.Len())); err != nil {
+		buf.ReleaseMulti(mb)
+		return nil, err
 	}
 	return mb, nil
 }
