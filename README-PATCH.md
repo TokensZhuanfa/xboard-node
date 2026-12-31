@@ -32,12 +32,8 @@ git push origin v1.13.1-pq.1
 ## 本地手动构建
 
 ```bash
-# 私有模块需要认证: 配置 deploy key 或 token
-git config --global url."git@github.com:".insteadOf "https://github.com/"
-export GIT_SSH_COMMAND="ssh -i /path/to/deploy_key -o IdentitiesOnly=yes"
-export GOPRIVATE="github.com/TokensZhuanfa/*"
 go mod tidy
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o xboard-node .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w"   -tags "with_quic with_utls with_wireguard with_acme with_clash_api"   -o xboard-node ./cmd/xboard-node
 ```
 
 ## 升级 reality 库的流程

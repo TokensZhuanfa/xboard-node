@@ -23,19 +23,6 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Configure access to private Xray-core fork
-        env:
-          DEPLOY_KEY: ${{ secrets.XRAY_FORK_DEPLOY_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          echo "$DEPLOY_KEY" > ~/.ssh/xray_fork_key
-          chmod 600 ~/.ssh/xray_fork_key
-          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-          git config --global url."git@github.com:".insteadOf "https://github.com/"
-          echo "GIT_SSH_COMMAND=ssh -i ~/.ssh/xray_fork_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" >> "$GITHUB_ENV"
-          echo "GOPRIVATE=github.com/TokensZhuanfa/*" >> "$GITHUB_ENV"
-          echo "GOFLAGS=-mod=mod" >> "$GITHUB_ENV"
-
       - name: Run tests
         run: make test
 
@@ -58,19 +45,6 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Configure access to private Xray-core fork
-        env:
-          DEPLOY_KEY: ${{ secrets.XRAY_FORK_DEPLOY_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          echo "$DEPLOY_KEY" > ~/.ssh/xray_fork_key
-          chmod 600 ~/.ssh/xray_fork_key
-          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-          git config --global url."git@github.com:".insteadOf "https://github.com/"
-          echo "GIT_SSH_COMMAND=ssh -i ~/.ssh/xray_fork_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" >> "$GITHUB_ENV"
-          echo "GOPRIVATE=github.com/TokensZhuanfa/*" >> "$GITHUB_ENV"
-          echo "GOFLAGS=-mod=mod" >> "$GITHUB_ENV"
-
       - name: Build
         env:
           VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
@@ -83,8 +57,8 @@ jobs:
 
       - name: Checksums
         run: |
-          sha256sum xboard-node-${{ matrix.goos }}-${{ matrix.goarch }} > checksums.txt
-          sha256sum xbctl-${{ matrix.goos }}-${{ matrix.goarch }} >> checksums.txt
+          sha256sum xboard-node-${{ matrix.goos }}-${{ matrix.goarch }} > checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt
+          sha256sum xbctl-${{ matrix.goos }}-${{ matrix.goarch }} >> checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -93,7 +67,7 @@ jobs:
           path: |
             xboard-node-${{ matrix.goos }}-${{ matrix.goarch }}
             xbctl-${{ matrix.goos }}-${{ matrix.goarch }}
-            checksums.txt
+            checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt
 
   release:
     name: Release
@@ -103,17 +77,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
           path: dist
       - name: Merge checksums
         run: |
           cd dist
-          # artifact 名冲突时后下载的覆盖, 重新生成完整校验和
-          sha256sum xboard-node-linux-amd64 xboard-node-linux-arm64 xbctl-linux-amd64 xbctl-linux-arm64 > checksums.txt
+          cat checksums-linux-amd64.txt checksums-linux-arm64.txt > checksums.txt
+          rm -f checksums-linux-*.txt
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
