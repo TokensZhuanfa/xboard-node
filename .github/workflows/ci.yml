@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, dev]
+    branches: [main, master, dev, level2-upstream-port]
     tags: ["v*"]
   pull_request:
     branches: [main, master]
