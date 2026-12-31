@@ -6,6 +6,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
@@ -206,14 +207,12 @@ func (d *LimitDispatcher) ResetConns() {
 
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
-	d.mu.RLock()
-	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
-
 	aliveIPs = make(map[int]map[string]bool)
 
-	for email, ipsMap := range limitedIPs {
+	// limitedIPs is mutated under mu elsewhere — hold RLock for the whole scan.
+	d.mu.RLock()
+	emailToUID := d.emailToUID
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
@@ -226,6 +225,7 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 			aliveIPs[uid] = ipSet
 		}
 	}
+	d.mu.RUnlock()
 
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {
 		email := key.(string)
@@ -431,11 +431,7 @@ type rateLimitReader struct {
 	ctx     context.Context
 }
 
-func (r *rateLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb, err := r.Reader.ReadMultiBuffer()
-	if err != nil {
-		return mb, err
-	}
+func (r *rateLimitReader) throttle(mb buf.MultiBuffer) (buf.MultiBuffer, error) {
 	ctx := r.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -451,4 +447,29 @@ func (r *rateLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		}
 	}
 	return mb, nil
+}
+
+func (r *rateLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.Reader.ReadMultiBuffer()
+	if err != nil {
+		return mb, err
+	}
+	return r.throttle(mb)
+}
+
+// ReadMultiBufferTimeout forwards timeout reads to the underlying reader when
+// it supports them — sniffing and mux paths type-assert buf.TimeoutReader, and
+// hiding the capability would degrade them to goroutine-based fallback.
+func (r *rateLimitReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	var mb buf.MultiBuffer
+	var err error
+	if tr, ok := r.Reader.(buf.TimeoutReader); ok {
+		mb, err = tr.ReadMultiBufferTimeout(d)
+	} else {
+		mb, err = r.Reader.ReadMultiBuffer()
+	}
+	if err != nil {
+		return mb, err
+	}
+	return r.throttle(mb)
 }
