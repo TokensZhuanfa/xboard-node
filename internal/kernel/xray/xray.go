@@ -3,6 +3,7 @@ package xray
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -570,8 +571,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 
 	case "shadowsocks":
 		if strings.HasPrefix(nc.Cipher, "2022-blake3-") {
-			// 2022-blake3 multi-user mode
-			mu.Account = &ss2022.MemoryAccount{Key: u.UUID}
+			// 2022-blake3 multi-user mode — mirrors upstream Account.AsAccount:
+			// base64-decode the key string, fall back to raw bytes.
+			raw, err := base64.StdEncoding.DecodeString(u.UUID)
+			if err != nil {
+				raw = []byte(u.UUID)
+			}
+			mu.Account = &ss2022.MemoryAccount{Key: raw}
 		} else {
 			// Traditional SS — build via getCipher path
 			ct := parseCipherType(nc.Cipher)
@@ -601,7 +607,8 @@ func parseCipherType(cipher string) shadowsocks.CipherType {
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		// upstream dropped the plain cipher; UNKNOWN fails loudly instead of misencrypting
+		return shadowsocks.CipherType_UNKNOWN
 	default:
 		return shadowsocks.CipherType_AES_256_GCM
 	}
