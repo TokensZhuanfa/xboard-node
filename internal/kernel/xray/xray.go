@@ -142,6 +142,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	var ld *LimitDispatcher
 	if inst.Dispatcher != nil {
 		ld = NewLimitDispatcher(inst.Dispatcher)
+		ld.SetVisionMode(nodeConfig != nil && nodeConfig.Flow == "xtls-rprx-vision")
 		inst.Dispatcher = ld
 	}
 	for _, ib := range inbounds {

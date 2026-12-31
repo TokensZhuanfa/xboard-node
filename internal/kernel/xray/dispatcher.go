@@ -40,6 +40,13 @@ type LimitDispatcher struct {
 	// matching cedar bandwidth-feature semantics). Protected by mu.
 	speedLimiters map[string]*rate.Limiter
 
+	// visionMode: when the inbound uses xtls-rprx-vision, stream-level write
+	// blocking corrupts the XTLS frame state machine and kills connections.
+	// Speed limiting is fundamentally incompatible with vision in a wrapper
+	// architecture (cedar hit the same wall), so wrappers degrade to
+	// close-tracking only — device admission still applies.
+	visionMode atomic.Bool
+
 	connCount atomic.Int64
 }
 
@@ -135,6 +142,9 @@ func (d *LimitDispatcher) trackLink(ctx context.Context, link *buf.Link, email, 
 	}
 
 	limiter := d.limiterFor(email)
+	if d.visionMode.Load() {
+		limiter = nil
+	}
 
 	if limiter != nil {
 		link.Writer = &rateLimitWriter{
@@ -194,6 +204,12 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits m
 		keys = append(keys, k)
 	}
 	nlog.Core().Info("xray-diag: UpdateLimits", "speedKeys", keys, "deviceKeys", len(deviceLimits))
+}
+
+// SetVisionMode marks whether the inbound negotiates xtls-rprx-vision.
+// In vision mode speed wrappers are skipped (see visionMode comment).
+func (d *LimitDispatcher) SetVisionMode(on bool) {
+	d.visionMode.Store(on)
 }
 
 // ResetConns clears all tracked connection state.
